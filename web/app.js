@@ -799,9 +799,6 @@ function viewSettings() {
       <p class="hint">Nothing is sent anywhere: scans, readings and corrections stay in this browser profile on this computer.
       Download the Excel file to keep results elsewhere.</p>
       <button id="eraseBtn" class="ghost">Erase everything in this browser</button>
-      <h2 style="margin-top:22px">Try the screens without scans</h2>
-      <p class="hint">Load a file of saved page readings (<code>{"pages": [...]}</code>, as the tests use) to try the review screens and the Excel export.</p>
-      <input type="file" id="demoFile" accept=".json"> <button id="demoBtn" class="ghost">Load demo</button>
     </div>
   </div>`;
 
@@ -851,16 +848,6 @@ function viewSettings() {
     }
   };
   if ($("#dlSpec")) $("#dlSpec").onclick = async () => download(await dbGet("kv", "spec"), "spec.json", "application/json");
-  $("#demoBtn").onclick = async () => {
-    const f = $("#demoFile").files[0];
-    if (!f) return flash("Choose a readings file first.", "warn");
-    if (!state.form) return flash("Load the form first.", "warn");
-    try {
-      state.demoFixtures = JSON.parse(await f.text()).pages;
-    } catch (e) { return flash("That file is not a readings file.", "err"); }
-    location.hash = "#/";
-    startRun([{ demo: true, name: "demo (" + f.name + ")", pages: state.demoFixtures.length }]);
-  };
   $("#eraseBtn").onclick = async () => {
     if (confirmRemove.pending !== "erase") {
       confirmRemove.pending = "erase";
