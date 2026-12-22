@@ -12,6 +12,9 @@ import * as pdfjs from "./vendor/pdfjs/pdf.min.mjs";
 import * as omr from "./omr.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
+// decoders for scanner images (black-and-white CCITT/JBIG2 pages, JPEG 2000): without them
+// such pages render as blank paper
+const PDF_OPTS = { wasmUrl: new URL("./vendor/pdfjs/wasm/", import.meta.url).href };
 
 const ENGINE_FILES = ["formspec.py", "resolve.py", "assemble.py", "export.py", "extractor.py",
                       "specbuilder.py", "store.py", "layout.py", "bridge.py"];
@@ -221,7 +224,7 @@ async function blobGray(blob) {
 // The blank form: its text gives the answer-box positions (layout.py), its rendered
 // pages are what every scan is compared with (omr.js).
 async function loadBlankForm(bytes) {
-  const task = pdfjs.getDocument({ data: new Uint8Array(bytes).slice() });
+  const task = pdfjs.getDocument({ ...PDF_OPTS, data: new Uint8Array(bytes).slice() });
   const doc = await task.promise;
   const runs = [], pages = [];
   for (let p = 1; p <= doc.numPages; p++) {
@@ -241,9 +244,22 @@ async function loadBlankForm(bytes) {
   return state.layout;
 }
 
+async function checkRendered(page, canvas, i) {
+  // a page holding a scanned image that came out as plain white could not be decoded:
+  // stop rather than read it as a blank page
+  const g = canvasGray(canvas).g;
+  let dark = 0;
+  for (let k = 0; k < g.length; k += 3) if (g[k] < 200) dark++;
+  if (dark > 20) return;
+  const ops = await page.getOperatorList();
+  const img = new Set([pdfjs.OPS.paintImageXObject, pdfjs.OPS.paintInlineImageXObject, pdfjs.OPS.paintImageMaskXObject]);
+  if (ops.fnArray.some(f => img.has(f)))
+    throw new Error(`page ${i + 1}: the scanned image could not be decoded (it came out blank). Please report this.`);
+}
+
 async function renderPdf(file, fhash) {
   const buf = await file.arrayBuffer();
-  const task = pdfjs.getDocument({ data: new Uint8Array(buf) });
+  const task = pdfjs.getDocument({ ...PDF_OPTS, data: new Uint8Array(buf) });
   const doc = await task.promise;
   const n = doc.numPages;
   for (let i = 0; i < n; i++) {
@@ -254,6 +270,7 @@ async function renderPdf(file, fhash) {
     updateProgress();
     const page = await doc.getPage(i + 1);
     const canvas = await renderPage(page, PAGE_WIDTH_PX);
+    await checkRendered(page, canvas, i);
     const blob = await new Promise(r => canvas.toBlob(r, "image/jpeg", JPEG_QUALITY));
     await dbPut("images", key, blob);
     page.cleanup();

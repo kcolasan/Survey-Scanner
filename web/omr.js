@@ -29,6 +29,8 @@ export const DEFAULTS = {
   ringThreshold: 0.10,     // ... and that is flagged as unsure
   labelThreshold: 0.10,    // extra ink around the option's label (e.g. a circled answer): unsure
   writingMinPixels: 60,    // extra-ink pixels in a handwriting area before it counts as written
+  lightMark: 0.018,        // a light tick or slash: this much ink in the box ...
+  lightRing: 0.015,        // ... and this much around it, with every other box of the question clean
   boxFound: 0.55,          // share of a box's printed outline that must be found on the scan
   checkBlank: true,        // flag questions where nothing was read as marked
 };
@@ -90,6 +92,28 @@ function inkMapLocal(img) {
       const level = Math.max(b, paper * 0.55);
       m[y * img.w + x] = img.g[y * img.w + x] < Math.min(level * 0.72, paper * 0.8) ? 1 : 0;
     }
+  }
+  return removeSpecks(m, img.w, img.h, 7);
+}
+
+function removeSpecks(m, w, h, minSize) {
+  // drop tiny isolated dots (the dither of shaded areas in black-and-white scans, dust);
+  // pen and pencil strokes are joined-up and much larger
+  const seen = new Uint8Array(m.length), stack = new Int32Array(m.length), comp = [];
+  for (let i = 0; i < m.length; i++) {
+    if (!m[i] || seen[i]) continue;
+    let sp = 0; stack[sp++] = i; seen[i] = 1; comp.length = 0;
+    while (sp) {
+      const k = stack[--sp]; comp.push(k);
+      const x = k % w, y = (k / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const j = yy * w + xx;
+        if (m[j] && !seen[j]) { seen[j] = 1; stack[sp++] = j; }
+      }
+    }
+    if (comp.length < minSize) for (const k of comp) m[k] = 0;
   }
   return m;
 }
@@ -577,6 +601,16 @@ export function readPage(scan, tpl, form, expectedPage, opts = {}) {
     for (const x of list) {
       if (x.c >= o.markThreshold || x.r >= o.ringMark) marked.push(x.opt);
       else if (x.c >= o.unsureThreshold || x.r >= o.ringThreshold || x.ls >= o.labelThreshold) unsure.push(x.opt);
+    }
+    // a light stroke through a box (a quick tick or slash) leaves less ink inside it than a
+    // fill or a cross, but it also crosses the band around the box: count it as a mark when
+    // every other box of the question is clean
+    if (!marked.length) {
+      const cand = list.filter(x => x.c >= o.lightMark && x.r >= o.lightRing);
+      if (cand.length === 1 && list.every(x => x === cand[0] || (x.c < 0.006 && x.r < 0.012))) {
+        marked.push(cand[0].opt);
+        if (unsure.includes(cand[0].opt)) unsure.splice(unsure.indexOf(cand[0].opt), 1);
+      }
     }
     // ink spilling over from a clear mark on the box next to it is not a second answer:
     // a weaker mark right beside a much stronger one is flagged as unsure instead
