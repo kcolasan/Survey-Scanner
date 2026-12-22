@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="stats">
+  <div class="stat"><b>{{ stats.surveys }}</b><span>surveys found</span></div>
+  <div class="stat {{ 'alert' if stats.needs }}"><b>{{ stats.needs }}</b><span>need review</span></div>
+  <div class="stat"><b>{{ stats.reviewed }}</b><span>reviewed</span></div>
+  <div class="stat"><b>{{ stats.clean }}</b><span>clean</span></div>
+  <div class="stat"><b>{{ stats.open_flags }}</b><span>open flags</span></div>
+</div>
+
+<div class="card" id="progress" {% if not status.running %}style="display:none"{% endif %}>
+  <div class="row"><b>Reading pages&hellip;</b><span class="mute" id="ptext"></span></div>
+  <div class="bar" style="margin-top:8px"><i id="pbar"></i></div>
+</div>
+{% if status.errors %}
+<div class="msg err"><b>{{ status.errors|length }} problem(s) during the last run</b> (failed pages are retried when you press Process again):
+  <ul style="margin:6px 0 0 18px">{% for e in status.errors[-8:] %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+
+<h2>Add scans</h2>
+<div class="card">
+  {% if not has_key and not mock %}
+  <div class="msg err">ANTHROPIC_API_KEY is not set in the environment that started this app, so pages cannot be read yet. See the README.</div>
+  {% endif %}
+  <form method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" class="row">
+    <input type="file" name="pdfs" accept="application/pdf" multiple required>
+    <button>Upload &amp; process</button>
+    <span class="mute">One PDF per survey, or several surveys in one PDF ({{ TOTAL }} pages each).</span>
+  </form>
+  <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+  <form method="post" action="{{ url_for('process') }}" class="row">
+    <button class="ghost">Process inbox</button>
+    <span class="mute">Reads every PDF in <code>data/inbox</code> (drop scanner output there). {{ inbox|length }} file(s) waiting or done. Pages already read are skipped.</span>
+  </form>
+</div>
+
+<h2>Respondent ID roster <span class="mute" style="font-weight:400;font-size:14px">(optional)</span></h2>
+<div class="card">
+  <p class="mute" style="margin-top:0">Paste or upload the list of valid IDs. IDs not on the list are flagged, and IDs on the list that were never scanned are reported in the export.
+    {% if roster_n %}<b>{{ roster_n }}</b> IDs loaded; <b>{{ roster_missing }}</b> not scanned yet.{% endif %}</p>
+  <form method="post" action="{{ url_for('roster') }}" enctype="multipart/form-data">
+    <textarea name="text" placeholder="1001&#10;1002&#10;1003"></textarea>
+    <div class="row" style="margin-top:8px"><input type="file" name="file" accept=".csv,.txt"><button class="ghost">Save roster</button></div>
+  </form>
+</div>
+
+<h2>Files</h2>
+{% if files %}
+<table>
+  <tr><th>File</th><th>Pages</th><th>Surveys in it</th><th></th></tr>
+  {% for f in files %}
+  <tr><td>{{ f.name }}</td><td>{{ f.pages }}</td><td>{{ (f.pages / TOTAL)|round(1) }}</td>
+      <td><form method="post" action="{{ url_for('remove_file', fhash=f.hash) }}" onsubmit="return confirm('Remove this file\'s readings and corrections from the app? The PDF stays in the inbox.')"><button class="small ghost">Remove</button></form></td></tr>
+  {% endfor %}
+</table>
+{% else %}<p class="mute">No files yet.</p>{% endif %}
+
+<script>
+(function () {
+  var box = document.getElementById('progress'), bar = document.getElementById('pbar'), txt = document.getElementById('ptext');
+  var wasRunning = {{ 'true' if status.running else 'false' }};
+  function poll() {
+    fetch('{{ url_for("api_status") }}').then(function (r) { return r.json(); }).then(function (s) {
+      if (s.running) {
+        wasRunning = true; box.style.display = '';
+        var pct = s.pages_total ? Math.round(100 * s.pages_done / s.pages_total) : 0;
+        bar.style.width = pct + '%';
+        txt.textContent = s.pages_done + ' of ' + s.pages_total + ' pages  ·  file ' + Math.min(s.files_done + 1, s.files_total) + ' of ' + s.files_total + '  ·  ' + s.current;
+        setTimeout(poll, 1500);
+      } else if (wasRunning) { location.reload(); }
+      else { setTimeout(poll, 4000); }
+    }).catch(function () { setTimeout(poll, 5000); });
+  }
+  poll();
+})();
+</script>
+{% endblock %}

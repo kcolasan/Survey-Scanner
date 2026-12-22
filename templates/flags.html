@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block body %}
+<h2>Open flags <span class="mute" style="font-weight:400">({{ rows|length }})</span></h2>
+<table>
+  <tr><th>ID</th><th>Page</th><th>Q</th><th>Variable</th><th>Issue</th><th>Candidates</th><th></th></tr>
+  {% for s, f in rows %}
+  <tr>
+    <td><b>{{ s.id if s.id is not none else '—' }}</b></td>
+    <td>{{ f.page or '' }}</td><td>{{ f.paper_q }}</td><td><code>{{ f.var }}</code></td>
+    <td><span class="badge {{ f.severity }}">{{ f.severity }}</span> {{ f.message }}</td>
+    <td>{{ f.candidates|map(attribute='label')|join('  |  ') }}</td>
+    <td><a href="{{ url_for('survey_view', key=s.key, page=f.page or 1) }}">Review</a></td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="mute">No open flags.</td></tr>{% endfor %}
+</table>
+{% endblock %}

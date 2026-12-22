@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Survey {{ s.id }} · page {{ page }}{% endblock %}
+{% block body %}
+<style>
+  .split { display:grid; grid-template-columns:minmax(380px,1fr) minmax(380px,1fr); gap:18px; align-items:start; }
+  @media (max-width: 900px) { .split { grid-template-columns:1fr; } }
+  .scan { position:sticky; top:12px; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:8px; }
+  .scan img { width:100%; height:auto; display:block; border-radius:4px; }
+  .tabs { display:flex; gap:6px; flex-wrap:wrap; margin:10px 0 16px; }
+  .tab { padding:4px 11px; border:1px solid var(--line); border-radius:7px; text-decoration:none; background:var(--card); color:var(--ink); }
+  .tab.on { background:var(--brand); color:#fff; border-color:var(--brand); }
+  .tab.miss { opacity:.45; border-style:dashed; }
+  .tab b { background:var(--err); color:#fff; border-radius:9px; padding:0 6px; font-size:12px; margin-left:4px; }
+  fieldset.item { border:1px solid var(--line); border-radius:10px; margin:0 0 12px; padding:10px 14px 12px; background:var(--card); }
+  fieldset.item.flagged { border-color:var(--warn); background:var(--warnbg); }
+  fieldset.item legend { padding:0 6px; font-weight:600; }
+  .q { margin:2px 0 8px; color:var(--mute); font-size:13px; }
+  .opts label { display:block; padding:2px 0; cursor:pointer; }
+  .opts.grid { display:flex; gap:18px; flex-wrap:wrap; }
+  .opts.grid label { display:inline-block; }
+  .flag { font-size:13px; margin:4px 0 8px; padding:6px 10px; border-radius:7px; border:1px solid var(--line); background:var(--card); }
+  .flag.warn { border-color:var(--warn); } .flag.error { border-color:var(--err); } .flag.done { opacity:.6; }
+  .val { font-size:12px; color:var(--mute); margin-top:4px; }
+  .actions { position:sticky; bottom:0; background:var(--bg); padding:10px 0; display:flex; gap:10px; flex-wrap:wrap; border-top:1px solid var(--line); }
+</style>
+
+<div class="row">
+  <h2 style="margin:0">ID {{ s.id if s.id is not none else '(not read)' }}</h2>
+  <span class="badge {{ 'review' if s.status == 'needs review' else 'clean' if s.status == 'clean' else '' }}">{{ s.status }}</span>
+  <span class="mute">{{ s.site or 'site unknown' }} · {{ s.file_name }} #{{ s.ordinal }} · consent: {{ s.consent or 'not marked' }}</span>
+</div>
+
+<nav class="tabs">
+  {% for p in range(1, TOTAL + 1) %}
+    <a class="tab {{ 'on' if p == page }} {{ 'miss' if p not in s.pages }}" href="{{ url_for('survey_view', key=s.key, page=p) }}">{{ p }}{% if page_flags[p] %}<b>{{ page_flags[p]|length }}</b>{% endif %}</a>
+  {% endfor %}
+</nav>
+
+{% for f in page_level %}
+  <div class="msg {{ 'err' if f.severity == 'error' else 'warn' }}">{{ f.message }}{% if f.resolved %} <span class="mute">(accepted)</span>{% endif %}</div>
+{% endfor %}
+
+<div class="split">
+  <div class="scan">
+    {% if pg %}
+      <a href="{{ url_for('page_img', fhash=s.file_hash, idx=pg.idx) }}" target="_blank" title="Open full size">
+        <img src="{{ url_for('page_img', fhash=s.file_hash, idx=pg.idx) }}" alt="Scanned page {{ page }}"></a>
+      <div class="mute" style="font-size:12px;margin-top:4px">Scan position {{ pg.idx + 1 }} in {{ s.file_name }} · click image for full size</div>
+    {% else %}
+      <p class="mute" style="padding:30px;text-align:center">Page {{ page }} was not found in this survey's scan.</p>
+    {% endif %}
+  </div>
+
+  <form method="post" action="{{ url_for('survey_save', key=s.key) }}">
+    <input type="hidden" name="page" value="{{ page }}">
+    {% if not vars %}<p class="mute">This page has no answers (intentionally blank).</p>{% endif %}
+
+    {% for var in vars %}
+      {% set it = ITEMS[var] %}{% set cur = s['items'][var] %}
+      {% set mine = s.flags|selectattr('var', 'equalto', var)|list %}
+      {% set open = mine|rejectattr('resolved')|rejectattr('severity', 'equalto', 'info')|list %}
+      <fieldset class="item {{ 'flagged' if open }}">
+        <legend>{{ 'Q' ~ it.paper_q if it.paper_q != 'Consent' else 'Consent' }} · <code>{{ var }}</code></legend>
+        <div class="q">{{ it.row_label or it.prompt }}</div>
+
+        {% for f in mine %}
+          <div class="flag {{ f.severity }} {{ 'done' if f.resolved }}">
+            <b>{{ f.severity|upper }}</b> {{ f.message }}
+            {% if f.candidates %}<br>Candidates: {% for c in f.candidates %}<b>{{ c.label }}</b>{{ ', ' if not loop.last }}{% endfor %}{% endif %}
+            {% if f.resolved %}<br><i>Resolved by a reviewer.</i>{% endif %}
+          </div>
+        {% endfor %}
+
+        {% if it.kind == 'single' %}
+          <div class="opts {{ 'grid' if it.grid }}">
+            <label><input type="radio" name="sel_{{ var }}" value="" {{ 'checked' if not cur.selection.selected }}> <span class="mute">(blank / no answer)</span></label>
+            {% for o in it.options %}
+              <label><input type="radio" name="sel_{{ var }}" value="{{ o.id }}" {{ 'checked' if o.id in cur.selection.selected }}> {{ o.label }} <span class="mute">[{{ o.code }}]</span></label>
+            {% endfor %}
+          </div>
+          {% if it.text_col %}<div style="margin-top:6px">Write-in: <input type="text" name="txt_{{ var }}" value="{{ cur.selection.text or '' }}" size="40"></div>{% endif %}
+        {% elif it.kind == 'multi' %}
+          <div class="opts">
+            {% for o in it.options %}
+              <label><input type="checkbox" name="sel_{{ var }}" value="{{ o.id }}" {{ 'checked' if o.id in cur.selection.selected }}> {{ o.label }}
+                {% if o.id == it.text_option %}&nbsp;<input type="text" name="txt_{{ var }}" value="{{ cur.selection.text or '' }}" size="34" placeholder="write-in text">{% endif %}</label>
+            {% endfor %}
+          </div>
+        {% else %}
+          <input type="text" name="txt_{{ var }}" value="{{ cur.selection.text or '' }}" size="30">
+        {% endif %}
+
+        <div class="val">Exported as:
+          {% for c, v in cur['values'].items() %}<code>{{ c }}={{ '' if v is none else v }}</code> {% endfor %}
+          {% if cur.overridden %}<span class="badge">edited by reviewer</span>{% endif %}
+        </div>
+        {% if cur.overridden %}
+          <button class="small ghost" type="submit" form="undo_{{ var }}" style="margin-top:6px">Undo my change</button>
+        {% endif %}
+      </fieldset>
+    {% endfor %}
+
+    {% if page_level and not (page_level|rejectattr('resolved')|list|length == 0) %}
+      <label style="display:block;margin:6px 0"><input type="checkbox" name="ack_page_level" value="1"> Accept the page-level issue(s) above (e.g. a page that is genuinely missing)</label>
+    {% endif %}
+
+    <div class="actions">
+      <button type="submit" name="go" value="stay">Save page</button>
+      <button type="submit" name="go" value="next">Save &amp; next flagged &rarr;</button>
+      <a class="btn ghost" href="{{ url_for('survey_view', key=s.key, page=[page - 1, 1]|max) }}">&larr; Prev page</a>
+      <a class="btn ghost" href="{{ url_for('survey_view', key=s.key, page=[page + 1, TOTAL]|min) }}">Next page &rarr;</a>
+    </div>
+  </form>
+</div>
+
+{% for var in vars %}{% if s['items'][var].overridden %}
+  <form id="undo_{{ var }}" method="post" action="{{ url_for('survey_undo', key=s.key, var=var) }}"></form>
+{% endif %}{% endfor %}
+{% endblock %}

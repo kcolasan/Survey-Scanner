@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="row" style="margin-bottom:12px">
+  <h2 style="margin:0">Surveys</h2>
+  {% for k, label in [('review','Needs review'),('reviewed','Reviewed'),('clean','Clean'),('all','All')] %}
+    <a class="btn {{ '' if show == k else 'ghost' }} small" href="{{ url_for('survey_list', show=k) }}">{{ label }}</a>
+  {% endfor %}
+  <span class="mute">{{ rows|length }} shown</span>
+</div>
+<table>
+  <tr><th>ID</th><th>Site</th><th>File</th><th>Pages</th><th>Status</th><th>Open flags</th><th>Unanswered</th><th></th></tr>
+  {% for s in rows %}
+  {% set open = needs(s) %}
+  <tr>
+    <td><b>{{ s.id if s.id is not none else '—' }}</b></td>
+    <td>{{ s.site or '' }}</td>
+    <td class="mute">{{ s.file_name }} #{{ s.ordinal }}</td>
+    <td>{{ s.pages|length }}/{{ TOTAL }}</td>
+    <td><span class="badge {{ 'review' if s.status == 'needs review' else 'clean' if s.status == 'clean' else '' }}">{{ s.status }}</span></td>
+    <td>{% for f in open[:3] %}<span class="badge {{ f.severity }}" title="{{ f.message }}">{{ f.var or 'page ' ~ f.page }}</span> {% endfor %}{% if open|length > 3 %}<span class="mute">+{{ open|length - 3 }}</span>{% endif %}</td>
+    <td>{{ s.blank_items|length }}</td>
+    <td><a href="{{ url_for('survey_view', key=s.key, page=(open[0].page or 1) if open else 1) }}">Open</a></td>
+  </tr>
+  {% else %}<tr><td colspan="8" class="mute">Nothing here.</td></tr>{% endfor %}
+</table>
+{% endblock %}

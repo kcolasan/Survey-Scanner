@@ -1,0 +1,6 @@
+{
+  "form_dir": "config/forms/my_survey",
+  "model": "claude-sonnet-5-5",
+  "workers": 4,
+  "dpi": 150
+}

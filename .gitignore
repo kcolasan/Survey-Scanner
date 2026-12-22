@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+data/
+tests/_blank.jpg
+node_modules/
+# Survey forms (QSF, codebook, mapping, blank PDF) and any scans or readings stay off GitHub
+config/forms/*
+!config/forms/README.md
+*.pdf
+*.xlsx
+*.qsf
