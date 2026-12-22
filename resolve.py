@@ -32,6 +32,10 @@ def _cands(item, ids):
     return [{"id": i, "label": option_by_id(item, i)["label"]} for i in ids]
 
 
+CHECK_BLANK = ("No mark was found for this question. Check the scan in case a light or small mark was missed "
+               "(saving the page confirms it was left blank).")
+
+
 def resolve_item(item: dict, res: dict | None) -> tuple[dict, list, dict]:
     """Return (values by column, flags, selection) for one item.
 
@@ -66,6 +70,8 @@ def resolve_item(item: dict, res: dict | None) -> tuple[dict, list, dict]:
             flags.append(_flag("uncertain_mark", "warn",
                 "A mark may be present but is faint or ambiguous; left blank.",
                 _cands(item, unc)))
+        elif res.get("check_blank"):
+            flags.append(_flag("check_blank", "warn", CHECK_BLANK))
         if item.get("text_col"):
             values[item["text_col"]] = wi or None
             if not wi and res.get("write_in_ink"):
@@ -101,6 +107,8 @@ def resolve_item(item: dict, res: dict | None) -> tuple[dict, list, dict]:
         if unc:
             flags.append(_flag("uncertain_mark", "warn",
                 "Possible extra mark that is faint or ambiguous.", _cands(item, unc)))
+        if res.get("check_blank") and not marked and not unc:
+            flags.append(_flag("check_blank", "warn", CHECK_BLANK))
         if item.get("select_one_on_paper") and len(marked) > 1:
             flags.append(_flag("select_one_violated", "info",
                 "Paper says \"Select one\" but more than one box is marked. "

@@ -26,6 +26,8 @@ def _split_pages(file_info: dict, raws: list) -> list[dict]:
     # each page's answers go.
     surveys, cur = [], None
     for idx, raw in enumerate(raws):
+        if raw is not None and raw.get("blank"):
+            continue   # an empty back of a sheet (two-sided scanning): not part of any survey
         if raw is None or raw.get("error"):
             page_no = None
         else:
@@ -93,16 +95,22 @@ def _build_one(form, fhash, info, ordinal, sv, overrides, roster) -> dict:
          "items": {}, "row": {}, "flags": [], "id": None, "site": None, "consent": None}
 
     # ---- page-level problems ---------------------------------------------
-    for p in [p for p in range(1, total + 1) if p not in sv["pages"]]:
+    def has_items(p):
+        return bool(form["pages"].get(p) or form["pages"].get(str(p)))
+
+    # a page with no questions (e.g. one left blank on purpose) is not reported missing
+    for p in [p for p in range(1, total + 1) if p not in sv["pages"] and has_items(p)]:
         _add(s, "", "missing_page", "error", f"Page {p} of {total} was not found in the scan.", page=p)
     for idx in sv["unreadable"]:
         _add(s, "", "page_failed", "error",
              f"Page at scan position {idx + 1} in {info['name']} could not be read (see Process log). Retry processing.")
     for p, pg in sv["pages"].items():
         raw = pg["raw"]
+        if raw.get("local") and raw.get("page_note") and raw.get("footer_page") is not None:
+            _add(s, "", "page_check", "warn", f"Page {p}: {raw['page_note']}", page=p)
         if raw.get("footer_page") is None:
             _add(s, "", "footer_unreadable", "warn",
-                 f"Could not confirm which page this is (page {p} by its position in the scan). Check it is the right page.", page=p)
+                 f"Could not be sure which page this is (it looks most like page {p}). Check it is the right page, and check its answers.", page=p)
         elif raw.get("footer_total") not in (None, total):
             _add(s, "", "footer_total", "warn",
                  f"Page footer says 'of {raw['footer_total']}' (expected {total}). Is this the right form version?", page=p)

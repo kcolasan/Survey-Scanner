@@ -25,7 +25,7 @@ jobs:
         run: |
           sudo apt-get install -y -q poppler-utils
           pip install -r requirements.txt
-          for t in tests/test_bridge.py tests/test_extractor_http.py tests/test_second_form.py; do python "$t" || exit 1; done
+          for t in tests/test_bridge.py tests/test_extractor_http.py tests/test_second_form.py tests/test_reader_flags.py; do python "$t" || exit 1; done
       - name: Collect site files
         run: |
           mkdir _site

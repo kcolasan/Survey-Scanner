@@ -1,12 +1,18 @@
 // Reads marks on a scanned page by comparing it with the blank form, entirely in the browser.
 //
 // 1. The blank form's pages are rendered once at 150 dpi (the "template").
-// 2. A scanned page is matched against every template page to find which page it is.
-// 3. Small patches of printed text are located on the scan to work out how the scan is
-//    shifted, rotated or stretched relative to the template (an affine transform).
-// 4. For each answer box, ink on the scan that is not printed on the blank form is counted
-//    in and around the box. Enough extra ink means a mark; a little means "unsure".
-// 5. Handwriting areas (ID, numbers, write-in lines) are checked for extra ink only; a
+// 2. A scanned page is compared with every template page, at a range of sizes (photocopies
+//    and "fit to page" printing shrink or enlarge the page) and both ways up, to find which
+//    page it is and roughly where it sits.
+// 3. Small patches of printed text are located on the scan and a transform (shift, rotation,
+//    stretch) is fitted to them, ignoring patches that matched the wrong place.
+// 4. Every answer box is then looked for on the scan near where the transform puts it, so
+//    small local distortions (common in photocopies) do not move the measurement off the box.
+// 5. Ink on the scan that is not printed on the blank form is counted in and around each box,
+//    against the scan's local background (shaded table columns are darker than the paper).
+//    Enough extra ink means a mark; a little means "unsure". A question with nothing read,
+//    a box that could not be found, or a page that lined up poorly is flagged for checking.
+// 6. Handwriting areas (ID, numbers, write-in lines) are checked for extra ink only; a
 //    person types what is written in the review screen.
 //
 // Coordinates: template pixels at 150 dpi from the top-left corner; the layout (layout.py)
@@ -17,12 +23,14 @@ const PT = DPI / 72;
 
 // Defaults; the Settings page can change the two mark thresholds.
 export const DEFAULTS = {
-  markThreshold: 0.06,     // extra ink in and just around a box, as a share of the box area, for a mark
-  unsureThreshold: 0.03,   // above this but below markThreshold: flagged as unsure
+  markThreshold: 0.04,     // extra ink in and just around a box, as a share of the box area, for a mark
+  unsureThreshold: 0.004,  // above this but below markThreshold: flagged as unsure
   ringMark: 0.22,          // extra ink in a band around the box (a circle drawn round it) that counts as a mark
-  ringThreshold: 0.12,     // ... and that is flagged as unsure
+  ringThreshold: 0.10,     // ... and that is flagged as unsure
   labelThreshold: 0.10,    // extra ink around the option's label (e.g. a circled answer): unsure
   writingMinPixels: 60,    // extra-ink pixels in a handwriting area before it counts as written
+  boxFound: 0.55,          // share of a box's printed outline that must be found on the scan
+  checkBlank: true,        // flag questions where nothing was read as marked
 };
 
 // ------------------------------------------------------------------ images ----
@@ -33,20 +41,56 @@ export function toGray(imageData) {
   return { w, h, g };
 }
 
-function inkThreshold(img) {
-  // background level = 90th percentile of brightness; ink is clearly darker than that
-  const hist = new Uint32Array(256);
-  for (let i = 0; i < img.g.length; i += 7) hist[img.g[i]]++;
-  let total = 0; for (const v of hist) total += v;
-  let acc = 0, bg = 255;
-  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= total * 0.9) { bg = v; break; } }
-  return Math.max(60, Math.min(215, Math.round(bg * 0.78)));
+function rotate180(img) {
+  const g = new Uint8ClampedArray(img.g.length);
+  for (let i = 0, n = g.length; i < n; i++) g[i] = img.g[n - 1 - i];
+  return { w: img.w, h: img.h, g };
 }
 
-function inkMap(img) {
-  const t = inkThreshold(img);
+function percentile(img, q, step = 7) {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < img.g.length; i += step) hist[img.g[i]]++;
+  let total = 0; for (const v of hist) total += v;
+  let acc = 0;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= total * q) return v; }
+  return 255;
+}
+
+function inkMapGlobal(img) {
+  // for the clean template: ink is clearly darker than the paper
+  const t = Math.max(60, Math.min(215, Math.round(percentile(img, 0.9) * 0.78)));
   const m = new Uint8Array(img.w * img.h);
   for (let i = 0; i < m.length; i++) m[i] = img.g[i] < t ? 1 : 0;
+  return m;
+}
+
+function inkMapLocal(img) {
+  // for scans: ink is clearly darker than the paper *around it*, so shaded table columns,
+  // grey photocopy backgrounds and faint show-through from the other side are not ink.
+  const B = 24, bw = Math.ceil(img.w / B), bh = Math.ceil(img.h / B);
+  const bg = new Float32Array(bw * bh);
+  const hist = new Uint16Array(256);
+  for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+    hist.fill(0); let n = 0;
+    for (let y = by * B; y < Math.min(img.h, by * B + B); y += 2)
+      for (let x = bx * B; x < Math.min(img.w, bx * B + B); x += 2) { hist[img.g[y * img.w + x]]++; n++; }
+    let acc = 0, v = 255;
+    for (let k = 0; k < 256; k++) { acc += hist[k]; if (acc >= n * 0.8) { v = k; break; } }
+    bg[by * bw + bx] = v;
+  }
+  // smooth a little (max of the block and its neighbours' median keeps edges of shading sharp enough)
+  const paper = percentile(img, 0.9);
+  const m = new Uint8Array(img.w * img.h);
+  for (let y = 0; y < img.h; y++) {
+    const by = Math.min(bh - 1, (y / B) | 0);
+    for (let x = 0; x < img.w; x++) {
+      const b = bg[by * bw + Math.min(bw - 1, (x / B) | 0)];
+      // a block that is mostly ink (a filled bubble, a thick line) has a dark "background";
+      // never let the local level fall far below the paper's
+      const level = Math.max(b, paper * 0.55);
+      m[y * img.w + x] = img.g[y * img.w + x] < Math.min(level * 0.72, paper * 0.8) ? 1 : 0;
+    }
+  }
   return m;
 }
 
@@ -83,22 +127,55 @@ function shrink(img, f) {
   return { w, h, d: out };
 }
 
+function flatten(S) {
+  // remove the paper's overall greyness so a darker copy still compares well
+  const sorted = Float32Array.from(S.d).sort();
+  const base = sorted[Math.floor(sorted.length * 0.3)];
+  const d = new Float32Array(S.d.length);
+  for (let i = 0; i < d.length; i++) d[i] = Math.max(0, S.d[i] - base);
+  return { w: S.w, h: S.h, d };
+}
+
+function resample(S, s, w, h) {
+  // out(x, y) = S(s x, s y), bilinear; outside the scan counts as paper
+  const d = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const sy = y * s, y0 = Math.floor(sy), fy = sy - y0;
+    for (let x = 0; x < w; x++) {
+      const sx = x * s, x0 = Math.floor(sx), fx = sx - x0;
+      if (x0 < 0 || y0 < 0 || x0 + 1 >= S.w || y0 + 1 >= S.h) continue;
+      const i = y0 * S.w + x0;
+      d[y * w + x] = (S.d[i] * (1 - fx) + S.d[i + 1] * fx) * (1 - fy) + (S.d[i + S.w] * (1 - fx) + S.d[i + S.w + 1] * fx) * fy;
+    }
+  }
+  return { w, h, d };
+}
+
 // ------------------------------------------------------------------ template --
 // layout: from layout.py; pages: [{w, h, g}] rendered blank pages at DPI
 export function buildTemplate(layout, pages) {
-  const tpl = { pages: {} };
-  for (const [pno, lp] of Object.entries(layout.pages)) {
-    const img = pages[Number(pno) - 1];
-    if (!img) continue;
-    const ink = inkMap(img);
-    const t = { w: img.w, h: img.h, img, ink, inkDil: dilate(ink, img.w, img.h, 2),
-                s16: shrink(img, 16), small: shrink(img, 8), half: shrink(img, 2), boxes: [], zones: [] };
-    for (const b of lp.boxes) t.boxes.push({ ...b, ...refineBox(ink, img.w, img.h, b) });
+  const tpl = { pages: {}, all: [] };
+  for (let i = 0; i < pages.length; i++) {
+    const img = pages[i];
+    const lp = layout.pages[String(i + 1)] || { boxes: [], zones: [] };
+    const ink = inkMapGlobal(img);
+    const t = { pno: i + 1, w: img.w, h: img.h, img, ink, inkDil: dilate(ink, img.w, img.h, 3),
+                s32: flatten(shrink(img, 32)), s16: flatten(shrink(img, 16)), half: shrink(img, 2),
+                boxes: [], zones: [] };
+    let inkCount = 0; for (const v of ink) inkCount += v;
+    t.inkShare = inkCount / ink.length;
+    for (const b of lp.boxes) {
+      const rb = { ...b, ...refineBox(ink, img.w, img.h, b) };
+      rb.outline = outlineOf(ink, img.w, rb);
+      t.boxes.push(rb);
+    }
     for (const z of lp.zones) t.zones.push({ ...z, px0: z.x0 * PT, py0: z.y0 * PT, px1: z.x1 * PT, py1: z.y1 * PT });
     t.anchors = pickAnchors(t);
-    tpl.pages[pno] = t;
+    tpl.all.push(t);
+    if (lp.boxes.length || lp.zones.length || layout.pages[String(i + 1)]) tpl.pages[String(i + 1)] = t;
   }
   tpl.count = pages.length;
+  tpl.minInk = Math.min(...tpl.all.map(t => t.inkShare));
   return tpl;
 }
 
@@ -116,16 +193,24 @@ function refineBox(ink, w, h, b) {
             : { px0: b.x0 * PT, py0: b.y0 * PT, px1: b.x1 * PT, py1: b.y1 * PT, refined: false };
 }
 
+function outlineOf(ink, w, b) {
+  // the printed pixels of the box itself, used to find the box on the scan
+  const pts = [];
+  for (let y = Math.floor(b.py0); y <= Math.ceil(b.py1); y++)
+    for (let x = Math.floor(b.px0); x <= Math.ceil(b.px1); x++) if (ink[y * w + x]) pts.push(x, y);
+  return Int32Array.from(pts);
+}
+
 function pickAnchors(t) {
   // printed-text patches spread over the page, found on the half-size image
   const H = t.half, P = 24, out = [];
-  const cols = 4, rows = 6;
-  const top = Math.floor(H.h * 0.04), bottom = Math.floor(H.h * 0.96);
+  const cols = 5, rows = 8;
+  const top = Math.floor(H.h * 0.03), bottom = Math.floor(H.h * 0.97);
   for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
-    const x0 = Math.floor(H.w * (0.06 + 0.88 * c / cols)), x1 = Math.floor(H.w * (0.06 + 0.88 * (c + 1) / cols)) - P;
+    const x0 = Math.floor(H.w * (0.05 + 0.9 * c / cols)), x1 = Math.floor(H.w * (0.05 + 0.9 * (c + 1) / cols)) - P;
     const y0 = Math.floor(top + (bottom - top) * r / rows), y1 = Math.floor(top + (bottom - top) * (r + 1) / rows) - P;
     let best = null, bestV = 0;
-    for (let y = y0; y <= y1; y += 4) for (let x = x0; x <= x1; x += 4) {
+    for (let y = y0; y <= y1; y += 3) for (let x = x0; x <= x1; x += 3) {
       let s = 0, s2 = 0;
       for (let dy = 0; dy < P; dy += 2) for (let dx = 0; dx < P; dx += 2) { const v = H.d[(y + dy) * H.w + x + dx]; s += v; s2 += v * v; }
       const n = (P / 2) * (P / 2), mean = s / n, v = s2 / n - mean * mean;
@@ -159,47 +244,79 @@ function ncc(H, x, y, P, patch) {
 }
 
 // ------------------------------------------------------------------ page id ---
-// scan: {s16, small}; compares with every template page at 1/16 size, then refines the
-// shift for the best page at 1/8 size. Shifts are in 1/8-size pixels.
-export function identifyPage(scan, tpl) {
-  const scores = {};
-  for (const [pno, t] of Object.entries(tpl.pages)) scores[pno] = bestShift(scan.s16, t.s16, 6);
-  const ranked = Object.entries(scores).sort((a, b) => b[1].score - a[1].score);
-  const [bestP, best] = ranked[0];
-  const second = ranked[1] ? ranked[1][1].score : 0;
-  const fine = bestShift(scan.small, tpl.pages[bestP].small, 2, best.dx * 2, best.dy * 2);
-  return { page: Number(bestP), score: best.score, margin: best.score - second, dx: fine.dx, dy: fine.dy,
-           scores: Object.fromEntries(ranked.map(([p, v]) => [p, +v.score.toFixed(3)])) };
-}
+const SCALES = [];
+for (let s = 0.86; s <= 1.141; s += 0.02) SCALES.push(+s.toFixed(3));   // scan size / blank-form size
 
-export function shiftFor(scan, t) {
-  const c = bestShift(scan.s16, t.s16, 6);
-  return bestShift(scan.small, t.small, 2, c.dx * 2, c.dy * 2);
+function corr(A, B, dx, dy) {
+  // correlation of B with A shifted by (dx, dy), over the overlap
+  let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0, n = 0;
+  const w = Math.min(A.w, B.w), h = Math.min(A.h, B.h);
+  for (let y = Math.max(0, -dy); y < h && y + dy < A.h; y++) {
+    const ra = (y + dy) * A.w + dx, rb = y * B.w;
+    for (let x = Math.max(0, -dx); x < w && x + dx < A.w; x++) {
+      const a = A.d[ra + x], b = B.d[rb + x];
+      sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; n++;
+    }
+  }
+  if (n < 50) return -1;
+  const cov = sab - sa * sb / n, va = saa - sa * sa / n, vb = sbb - sb * sb / n;
+  return va > 0 && vb > 0 ? cov / Math.sqrt(va * vb) : -1;
 }
 
 function bestShift(A, B, R, cx = 0, cy = 0) {
-  // correlation of two small darkness maps over shifts of A relative to B
-  const w = Math.min(A.w, B.w), h = Math.min(A.h, B.h);
   let best = { score: -1, dx: 0, dy: 0 };
-  for (let dy = cy - R; dy <= cy + R; dy += 1) for (let dx = cx - R; dx <= cx + R; dx += 1) {
-    let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0, n = 0;
-    for (let y = Math.max(0, -dy); y < h && y + dy < A.h; y++) {
-      for (let x = Math.max(0, -dx); x < w && x + dx < A.w; x++) {
-        const a = A.d[(y + dy) * A.w + x + dx], b = B.d[y * B.w + x];
-        sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; n++;
-      }
-    }
-    const cov = sab - sa * sb / n, va = saa - sa * sa / n, vb = sbb - sb * sb / n;
-    const s = va > 0 && vb > 0 ? cov / Math.sqrt(va * vb) : -1;
+  for (let dy = cy - R; dy <= cy + R; dy++) for (let dx = cx - R; dx <= cx + R; dx++) {
+    const s = corr(A, B, dx, dy);
     if (s > best.score) best = { score: s, dx, dy };
   }
   return best;
 }
 
+function prepScan(scan) {
+  return { s32: flatten(shrink(scan, 32)), s16: flatten(shrink(scan, 16)) };
+}
+
+// Which page is this, how big is it and where is it? Returns the best pages in order, each
+// with a rough transform A0 (template px -> scan px).
+export function identifyPage(sc, tpl) {
+  const T = tpl.all;
+  // coarse: every page, every size, at 1/32
+  const coarse = T.map(() => ({ score: -1 }));
+  for (const s of SCALES) {
+    const R = resample(sc.s32, s, T[0].s32.w, T[0].s32.h);
+    for (let k = 0; k < T.length; k++) {
+      const b = bestShift(R, T[k].s32, 4);
+      if (b.score > coarse[k].score) coarse[k] = { ...b, s };
+    }
+  }
+  const order = coarse.map((c, k) => [k, c.score]).sort((a, b) => b[1] - a[1]).slice(0, 3).map(x => x[0]);
+  // fine: the three best pages at 1/16, sizes near the coarse one
+  const fine = [];
+  for (const k of order) {
+    const c = coarse[k], t = T[k];
+    let best = { score: -1 };
+    for (let s = c.s - 0.02; s <= c.s + 0.0201; s += 0.005) {
+      const R = resample(sc.s16, s, t.s16.w, t.s16.h);
+      const b = bestShift(R, t.s16, 3, c.dx * 2, c.dy * 2);
+      if (b.score > best.score) best = { ...b, s };
+    }
+    fine.push({ page: t.pno, score: best.score, s: best.s,
+                A0: [best.s, 0, best.s * best.dx * 16, 0, best.s, best.s * best.dy * 16] });
+  }
+  fine.sort((a, b) => b.score - a.score);
+  // every other page's coarse score, for the margin
+  const others = coarse.map((c, k) => [T[k].pno, c.score]).filter(([p]) => p !== fine[0].page);
+  const second = Math.max(fine[1] ? fine[1].score : -1, ...others.map(o => o[1] - 0.05));
+  return { ...fine[0], margin: fine[0].score - (fine[1] ? fine[1].score : second), ranked: fine,
+           scores: Object.fromEntries(coarse.map((c, k) => [T[k].pno, +c.score.toFixed(3)])) };
+}
+
 // ------------------------------------------------------------------ alignment -
-export function align(scanHalf, t, coarse) {
+export function align(scanHalf, t, A0) {
   // returns affine A (template px -> scan px): [a, b, c, d, e, f] with x' = a x + b y + c, y' = d x + e y + f
-  const match = (an, ex, ey, R, step) => {
+  const match = (an, A, R, step) => {
+    const [px, py] = mapPoint(A, (an.x + an.P / 2) * 2, (an.y + an.P / 2) * 2);
+    const ex = Math.round(px / 2 - an.P / 2), ey = Math.round(py / 2 - an.P / 2);
     let best = -1, bx = ex, by = ey;
     for (let dy = -R; dy <= R; dy += step) for (let dx = -R; dx <= R; dx += step) {
       const s = ncc(scanHalf, ex + dx, ey + dy, an.P, an.patch);
@@ -214,44 +331,58 @@ export function align(scanHalf, t, coarse) {
     }
     return { u: (an.x + an.P / 2) * 2, v: (an.y + an.P / 2) * 2, x: (bx + an.P / 2) * 2, y: (by + an.P / 2) * 2, s: best };
   };
-  // stage 1: wide search from the coarse shift; keep only confident matches
-  let pts = t.anchors.map(an => match(an, an.x + coarse.dx * 4, an.y + coarse.dy * 4, 18, 2)).filter(p => p.s > 0.6);
-  const first = fitRobust(pts.filter(p => p.s > 0.75).length >= 6 ? pts.filter(p => p.s > 0.75) : pts);
+  // stage 1: wide search around the rough transform, then a fit that ignores wrong matches
+  let pts = t.anchors.map(an => match(an, A0, 22, 2)).filter(p => p.s > 0.5);
+  const first = ransac(pts, 8);
+  let fin = first;
   if (first.A) {
     // stage 2: every patch searched again close to where the first fit puts it
-    const A1 = first.A;
-    pts = t.anchors.map(an => {
-      const [px, py] = mapPoint(A1, (an.x + an.P / 2) * 2, (an.y + an.P / 2) * 2);
-      return match(an, Math.round(px / 2 - an.P / 2), Math.round(py / 2 - an.P / 2), 4, 1);
-    }).filter(p => p.s > 0.6);
+    pts = t.anchors.map(an => match(an, first.A, 4, 1)).filter(p => p.s > 0.5);
+    fin = ransac(pts, 3);
+    if (!fin.A) fin = first;
   }
-  const fin = fitRobust(pts);
-  const A = fin.A || first.A || [1, 0, coarse.dx * 8, 0, 1, coarse.dy * 8];
-  return { A, n: fin.n, found: pts.length, resid: fin.resid };
+  const A = fin.A || A0;
+  // how much of the page the good matches cover (a fit from one corner extrapolates badly)
+  let spread = 0;
+  if (fin.inl && fin.inl.length) {
+    const vs = fin.inl.map(p => p.v), us = fin.inl.map(p => p.u);
+    spread = Math.min((Math.max(...vs) - Math.min(...vs)) / t.h, (Math.max(...us) - Math.min(...us)) / t.w);
+  }
+  return { A, n: fin.inl ? fin.inl.length : 0, found: pts.length, resid: fin.resid ?? Infinity, spread };
 }
 
-function fitRobust(pts) {
-  // drop matches that disagree with the typical shift (a patch matched to the wrong line of text)
-  let used = pts, A = null, resid = Infinity;
-  if (pts.length >= 3) {
-    const med = arr => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
-    const mdx = med(pts.map(p => p.x - p.u)), mdy = med(pts.map(p => p.y - p.v));
-    used = pts.filter(p => Math.hypot(p.x - p.u - mdx, p.y - p.v - mdy) <= 14);
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+
+function sane(A) {
+  // a plausible scan: size 0.8-1.25, little shear, rotation under ~8 degrees
+  const sx = Math.hypot(A[0], A[3]), sy = Math.hypot(A[1], A[4]);
+  return sx > 0.8 && sx < 1.25 && sy > 0.8 && sy < 1.25 && Math.abs(A[1]) < 0.15 && Math.abs(A[3]) < 0.15 &&
+         Math.abs(sx / sy - 1) < 0.08;
+}
+
+function ransac(pts, tol) {
+  if (pts.length < 3) return { A: null };
+  const R = rng(pts.length * 7919 + 17);
+  let bestInl = null;
+  const tries = Math.min(400, pts.length * pts.length * 2);
+  for (let k = 0; k < tries; k++) {
+    const i = (R() * pts.length) | 0, j = (R() * pts.length) | 0, l = (R() * pts.length) | 0;
+    if (i === j || j === l || i === l) continue;
+    const A = fitAffine([pts[i], pts[j], pts[l]], true);
+    if (!A || !sane(A)) continue;
+    const inl = pts.filter(p => residual(A, p) <= tol);
+    if (!bestInl || inl.length > bestInl.length) bestInl = inl;
   }
-  for (let iter = 0; iter < 6; iter++) {
-    if (used.length >= 6) A = fitAffine(used);
-    else if (used.length >= 1) A = fitShift(used);
-    else break;
-    const r = used.map(p => residual(A, p));
-    const sorted = [...r].sort((a, b) => a - b);
-    const med = sorted[Math.floor(sorted.length / 2)];
-    resid = med;
-    // remove the single worst match while it is clearly off, then refit
-    const worst = r.indexOf(sorted[sorted.length - 1]);
-    if (sorted[sorted.length - 1] <= Math.max(3, 2.5 * med) || used.length <= 6) break;
-    used = used.filter((_, i) => i !== worst);
+  if (!bestInl || bestInl.length < 4) return { A: null };
+  let A = fitAffine(bestInl), inl = bestInl;
+  for (let it = 0; it < 2; it++) {          // refit on everything that agrees with the fit
+    inl = pts.filter(p => residual(A, p) <= tol);
+    if (inl.length < 4) break;
+    A = fitAffine(inl);
   }
-  return { A, n: A ? used.length : 0, resid };
+  if (!A || !sane(A)) return { A: null };
+  const r = inl.map(p => residual(A, p)).sort((a, b) => a - b);
+  return { A, inl, resid: r[Math.floor(r.length / 2)] };
 }
 
 function residual(A, p) {
@@ -259,13 +390,7 @@ function residual(A, p) {
   return Math.hypot(x - p.x, y - p.y);
 }
 
-function fitShift(pts) {
-  let dx = 0, dy = 0;
-  for (const p of pts) { dx += p.x - p.u; dy += p.y - p.v; }
-  return [1, 0, dx / pts.length, 0, 1, dy / pts.length];
-}
-
-function fitAffine(pts) {
+function fitAffine(pts, exact = false) {
   // least squares for x' = a u + b v + c (and y' likewise), via 3x3 normal equations
   const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], bx = [0, 0, 0], by = [0, 0, 0];
   for (const p of pts) {
@@ -273,7 +398,7 @@ function fitAffine(pts) {
     for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) M[i][j] += r[i] * r[j]; bx[i] += r[i] * p.x; by[i] += r[i] * p.y; }
   }
   const sx = solve3(M, bx), sy = solve3(M, by);
-  if (!sx || !sy) return fitShift(pts);
+  if (!sx || !sy) return null;
   return [sx[0], sx[1], sx[2], sy[0], sy[1], sy[2]];
 }
 
@@ -281,7 +406,7 @@ function solve3(M, b) {
   const a = M.map((r, i) => [...r, b[i]]);
   for (let c = 0; c < 3; c++) {
     let p = c; for (let r = c + 1; r < 3; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r;
-    if (Math.abs(a[p][c]) < 1e-9) return null;
+    if (Math.abs(a[p][c]) < 1e-6) return null;
     [a[c], a[p]] = [a[p], a[c]];
     for (let r = 0; r < 3; r++) if (r !== c) { const f = a[r][c] / a[c][c]; for (let k = c; k < 4; k++) a[r][k] -= f * a[c][k]; }
   }
@@ -291,7 +416,7 @@ function solve3(M, b) {
 export function mapPoint(A, u, v) { return [A[0] * u + A[1] * v + A[2], A[3] * u + A[4] * v + A[5]]; }
 
 // ------------------------------------------------------------------ measuring -
-function extraInk(scanInk, sw, sh, t, A, x0, y0, x1, y1) {
+function extraInk(scanInk, sw, sh, t, A, ox, oy, x0, y0, x1, y1) {
   // pixels inked on the scan but not printed on the (dilated) blank form, over a template rectangle
   let extra = 0, n = 0;
   const X0 = Math.max(0, Math.floor(x0)), X1 = Math.min(t.w - 1, Math.ceil(x1));
@@ -300,55 +425,152 @@ function extraInk(scanInk, sw, sh, t, A, x0, y0, x1, y1) {
     for (let u = X0; u <= X1; u++) {
       n++;
       if (t.inkDil[v * t.w + u]) continue;
-      const x = Math.round(A[0] * u + A[1] * v + A[2]), y = Math.round(A[3] * u + A[4] * v + A[5]);
+      const x = Math.round(A[0] * u + A[1] * v + A[2] + ox), y = Math.round(A[3] * u + A[4] * v + A[5] + oy);
       if (x >= 0 && y >= 0 && x < sw && y < sh && scanInk[y * sw + x]) extra++;
     }
   }
   return { extra, n };
 }
 
-// scan: {w, h, g} at DPI, already identified as template page t (layout page number pno)
+function findBox(inkD, sw, sh, A, b, R = 5) {
+  // where is this box's printed outline on the scan, near where the page fit puts it?
+  const O = b.outline, n = O.length / 2;
+  if (n < 8) return { ox: 0, oy: 0, cov: 1, scores: null };
+  const base = new Int32Array(O.length);
+  for (let i = 0; i < O.length; i += 2) {
+    base[i] = Math.round(A[0] * O[i] + A[1] * O[i + 1] + A[2]);
+    base[i + 1] = Math.round(A[3] * O[i] + A[4] * O[i + 1] + A[5]);
+  }
+  const W = 2 * R + 1, scores = new Float32Array(W * W);
+  let best = -1, bo = [0, 0];
+  for (let oy = -R; oy <= R; oy++) for (let ox = -R; ox <= R; ox++) {
+    let hit = 0;
+    for (let i = 0; i < base.length; i += 2) {
+      const x = base[i] + ox, y = base[i + 1] + oy;
+      if (x >= 0 && y >= 0 && x < sw && y < sh && inkD[y * sw + x]) hit++;
+    }
+    const c = hit / n - 0.004 * (ox * ox + oy * oy);   // prefer the nearer of equal fits
+    scores[(oy + R) * W + ox + R] = hit / n;
+    if (c > best) { best = c; bo = [ox, oy]; }
+  }
+  return { ox: bo[0], oy: bo[1], cov: scores[(bo[1] + R) * W + bo[0] + R], scores, R };
+}
+
+function verify(inkD, sw, sh, t, A) {
+  // share of the blank form's printed pixels that are inked on the scan where the fit puts them
+  let hit = 0, n = 0;
+  for (let v = 0; v < t.h; v += 3) for (let u = (v / 3) % 3; u < t.w; u += 3) {
+    if (!t.ink[v * t.w + u]) continue;
+    n++;
+    const x = Math.round(A[0] * u + A[1] * v + A[2]), y = Math.round(A[3] * u + A[4] * v + A[5]);
+    if (x >= 0 && y >= 0 && x < sw && y < sh && inkD[y * sw + x]) hit++;
+  }
+  return n ? hit / n : 0;
+}
+
+function isBlankScan(scan, tpl) {
+  // a blank back (two-sided scanning of one-sided pages): almost no ink anywhere
+  const paper = percentile(scan, 0.9);
+  let ink = 0, n = 0;
+  const x0 = Math.floor(scan.w * 0.06), x1 = Math.floor(scan.w * 0.94), y0 = Math.floor(scan.h * 0.05), y1 = Math.floor(scan.h * 0.95);
+  for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2) { n++; if (scan.g[y * scan.w + x] < paper * 0.55) ink++; }
+  return ink / n < Math.max(0.0008, tpl.minInk * 0.12);
+}
+
+// scan: {w, h, g} at DPI. expectedPage: the page number its position suggests (a fallback only).
 export function readPage(scan, tpl, form, expectedPage, opts = {}) {
   const o = { ...DEFAULTS, ...opts };
-  const sc = { s16: shrink(scan, 16), small: shrink(scan, 8) };
-  const id = identifyPage(sc, tpl);
   const total = form.total_pages;
-  // trust the content match when it is clear; otherwise fall back to the scan position
-  let page = expectedPage, sure = false;
-  if (id.score > 0.35 && (id.margin > 0.04 || id.page === expectedPage)) { page = id.page; sure = true; }
+  if (isBlankScan(scan, tpl))
+    return { blank: true, footer_page: null, footer_total: null, spec_page: null, items: {}, page_note: "Blank page (skipped).",
+             legible_name_present: false, local: {} };
+  let sc = prepScan(scan), id = identifyPage(sc, tpl), flipped = false;
+  if (id.score < 0.6) {
+    // upside down?
+    const r = rotate180(scan), sr = prepScan(r), idr = identifyPage(sr, tpl);
+    if (idr.score > id.score + 0.1) { scan = r; sc = sr; id = idr; flipped = true; }
+  }
+  const ink = inkMapLocal(scan);
+  const inkD = dilate(ink, scan.w, scan.h, 1);
+  const half = shrink(scan, 2);
+  // line the scan up with the best few candidate pages and check how much of each one's
+  // printed text and lines is really there: that tells similar-looking pages apart
+  const cands = [];
+  for (const c of id.ranked.slice(0, 3)) {
+    if (c.score < 0.3) continue;
+    const ct = tpl.all[c.page - 1];
+    const al = align(half, ct, c.A0);
+    cands.push({ page: c.page, score: c.score, al, ver: verify(inkD, scan.w, scan.h, ct, al.A) });
+  }
+  cands.sort((a, b) => b.ver - a.ver);
+  const best = cands[0], second = cands[1];
+  const vmargin = best ? best.ver - (second ? second.ver : 0) : 0;
+  const sure = !!best && best.ver > 0.6 && (vmargin > 0.08 || best.page === expectedPage);
+  const page = best ? best.page : expectedPage;
   const t = tpl.pages[String(page)];
   const raw = { footer_page: sure ? page : null, footer_total: sure ? total : null, spec_page: page,
                 items: {}, page_note: "", legible_name_present: false,
-                local: { page_score: +id.score.toFixed(3), page_margin: +id.margin.toFixed(3) } };
+                local: { page_score: +id.score.toFixed(3), page_margin: +vmargin.toFixed(3), size: +(id.s || 1).toFixed(3),
+                         verified: best ? +best.ver.toFixed(3) : null,
+                         candidates: cands.map(c => [c.page, +c.ver.toFixed(3)]), flipped, scores: {} } };
+  if (flipped) raw.local.rotated = 180;
   if (!t || (!t.boxes.length && !t.zones.length)) return raw;
-  const half = shrink(scan, 2);
-  const al = align(half, t, id.page === page ? id : shiftFor(sc, t));
+  const al = best ? best.al : align(half, t, [1, 0, 0, 0, 1, 0]);
   raw.local.A = al.A.map(v => +v.toFixed(5));
   raw.local.anchors = al.n;
   raw.local.resid = Number.isFinite(al.resid) ? +al.resid.toFixed(2) : null;
-  const poor = al.n < 6 || !(al.resid <= 3);
-  if (poor) raw.page_note = "This page could not be lined up well with the blank form, so every mark on it is flagged for checking.";
-  const ink = inkMap(scan);
+  raw.local.spread = +al.spread.toFixed(2);
+  const poor = al.n < 8 || !(al.resid <= 2.5) || al.spread < 0.5 || !sure || best.ver < 0.75;
+  if (poor) raw.page_note = sure
+    ? "This page could not be lined up well with the blank form, so every question on it is flagged for checking."
+    : "Could not be sure which page this is, so every question on it is flagged for checking.";
   const A = al.A;
+
+  // find every box; boxes of one question share their local offset (a filled bubble can
+  // "fit" anywhere, its printed neighbours cannot)
+  const found = new Map();
+  const byVarBoxes = {};
+  for (const b of t.boxes) (byVarBoxes[b.var] ||= []).push(b);
+  for (const [v, boxes] of Object.entries(byVarBoxes)) {
+    const fits = boxes.map(b => findBox(inkD, scan.w, scan.h, A, b));
+    const med = arr => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
+    const mx = med(fits.map(f => f.ox)), my = med(fits.map(f => f.oy));
+    boxes.forEach((b, k) => {
+      const f = fits[k];
+      // use the box's own fit if it agrees with its neighbours, otherwise theirs
+      const near = Math.abs(f.ox - mx) <= 2 && Math.abs(f.oy - my) <= 2;
+      const ox = near ? f.ox : mx, oy = near ? f.oy : my;
+      const cov = f.scores ? f.scores[(oy + f.R) * (2 * f.R + 1) + ox + f.R] : 1;
+      found.set(b, { ox, oy, cov });
+    });
+  }
 
   const byVar = {};
   for (const b of t.boxes) {
+    const { ox, oy, cov } = found.get(b);
     const bw = b.px1 - b.px0, bh = b.py1 - b.py0, area = (bw + 1) * (bh + 1);
     // core: the box itself and a small margin (fills, ticks, crosses, slashes)
     const cm = bw * 0.2;
-    const core = extraInk(ink, scan.w, scan.h, t, A, b.px0 - cm, b.py0 - cm, b.px1 + cm, b.py1 + cm);
+    const core = extraInk(ink, scan.w, scan.h, t, A, ox, oy, b.px0 - cm, b.py0 - cm, b.px1 + cm, b.py1 + cm);
     // ring: a band around the box (a circle drawn round the bubble, ticks that start beside it)
     const rm = bw * 0.75;
-    const wide = extraInk(ink, scan.w, scan.h, t, A, b.px0 - rm, b.py0 - rm * 0.7, b.px1 + rm, b.py1 + rm * 0.7);
+    const wide = extraInk(ink, scan.w, scan.h, t, A, ox, oy, b.px0 - rm, b.py0 - rm * 0.7, b.px1 + rm, b.py1 + rm * 0.7);
     const c = core.extra / area, r = (wide.extra - core.extra) / Math.max(wide.n - core.n, 1);
     let ls = 0;
     const lx1 = (b.lx1 || 0) * PT;
     if (lx1 > b.px1 + 10) {
-      const lab = extraInk(ink, scan.w, scan.h, t, A, b.px1 + rm + 2, b.py0 - bh * 0.6, lx1 + 8, b.py1 + bh * 0.6);
+      const lab = extraInk(ink, scan.w, scan.h, t, A, ox, oy, b.px1 + rm + 2, b.py0 - bh * 0.6, lx1 + 8, b.py1 + bh * 0.6);
       ls = lab.extra / Math.max(lab.n, 1);
     }
-    (byVar[b.var] ||= []).push({ opt: b.opt, c, r, ls, cx: (b.px0 + b.px1) / 2, cy: (b.py0 + b.py1) / 2, size: Math.max(bw, bh) });
+    (byVar[b.var] ||= []).push({ opt: b.opt, c, r, ls, cov, cx: (b.px0 + b.px1) / 2, cy: (b.py0 + b.py1) / 2, size: Math.max(bw, bh) });
   }
+  // the printed boxes of a photocopy are heavier than on the blank form; what an empty box
+  // reads on this page (most boxes are empty) is taken off every box
+  const all = Object.values(byVar).flat();
+  const q30 = arr => { const a = [...arr].sort((x, y) => x - y); return a.length ? a[Math.floor(a.length * 0.3)] : 0; };
+  const bc = Math.min(0.05, q30(all.map(x => x.c))), br = Math.min(0.08, q30(all.map(x => x.r)));
+  for (const x of all) { x.c = Math.max(0, x.c - bc); x.r = Math.max(0, x.r - br); }
+  raw.local.base = [+bc.toFixed(3), +br.toFixed(3)];
   const scores = {};
   for (const [v, list] of Object.entries(byVar)) {
     const marked = [], unsure = [];
@@ -365,20 +587,27 @@ export function readPage(scan, tpl, form, expectedPage, opts = {}) {
         (y.c >= Math.max(0.15, 2 * x.c) || y.r >= o.ringMark));
       if (strong) { marked.splice(marked.indexOf(x.opt), 1); unsure.push(x.opt); }
     }
-    raw.items[v] = poor ? { marked: [], uncertain: [...marked, ...unsure] } : { marked, uncertain: unsure };
-    scores[v] = Object.fromEntries(list.map(x => [x.opt, [+x.c.toFixed(3), +x.r.toFixed(3), +x.ls.toFixed(3)]]));
+    // a box whose printed outline was not found where expected may have been measured in
+    // the wrong place: anything not clearly marked there is unsure
+    const lost = list.filter(x => x.cov < o.boxFound && !marked.includes(x.opt) && !unsure.includes(x.opt)).map(x => x.opt);
+    const item = poor ? { marked: [], uncertain: [...marked, ...unsure, ...(marked.length || unsure.length ? [] : lost)] }
+                      : { marked, uncertain: [...unsure, ...(marked.length ? [] : lost)] };
+    if (o.checkBlank && !item.marked.length && !item.uncertain.length) item.check_blank = true;
+    if (poor && !item.marked.length && !item.uncertain.length) item.check_blank = true;
+    raw.items[v] = item;
+    scores[v] = Object.fromEntries(list.map(x => [x.opt, [+x.c.toFixed(3), +x.r.toFixed(3), +x.ls.toFixed(3), +x.cov.toFixed(2)]]));
   }
   raw.local.scores = scores;
 
   for (const z of t.zones) {
-    const r = extraInk(ink, scan.w, scan.h, t, A, z.px0, z.py0, z.px1, z.py1);
+    const r = extraInk(ink, scan.w, scan.h, t, A, 0, 0, z.px0, z.py0, z.px1, z.py1);
     const written = r.extra >= o.writingMinPixels;
     if (z.role === "write_in") {
       const it = (raw.items[z.var] ||= { marked: [], uncertain: [] });
       it.write_in = "";
       it.write_in_ink = written;
     } else {
-      raw.items[z.var] = { text: "", handwriting: written };
+      raw.items[z.var] = { text: "", handwriting: written || poor };
     }
     (raw.local.zones ||= {})[z.var] = r.extra;
   }

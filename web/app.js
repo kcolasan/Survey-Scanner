@@ -18,6 +18,7 @@ const ENGINE_FILES = ["formspec.py", "resolve.py", "assemble.py", "export.py", "
 const WHEELS = ["et_xmlfile-2.0.0-py3-none-any.whl", "openpyxl-3.1.5-py2.py3-none-any.whl"];
 const PAGE_WIDTH_PX = Math.round(8.5 * omr.DPI);   // scans are rendered to the blank form's width
 const JPEG_QUALITY = 0.85;
+const SETTINGS_VERSION = 2;
 
 // ------------------------------------------------------------------ storage ---
 const DB_NAME = "survey-scanner";
@@ -104,7 +105,9 @@ async function boot() {
   state.py = py;
   state.bridge = py.pyimport("bridge");
 
-  Object.assign(state.settings, (await dbGet("kv", "settings")) || {});
+  const savedSettings = await dbGet("kv", "settings");
+  // thresholds saved by an earlier version of the reader mean something different now
+  if (savedSettings && savedSettings.version === SETTINGS_VERSION) Object.assign(state.settings, savedSettings);
   state.roster = (await dbGet("kv", "roster")) || "";
   state.files = await dbAll("files");
   const spec = await dbGet("kv", "spec");
@@ -116,6 +119,8 @@ async function boot() {
     try { await loadBlankForm(blank); } catch (e) { flash("The saved blank form could not be loaded: " + e.message, "err"); }
   }
   const raws = await dbAll("raws");
+  // pages read by the earlier reader (before photocopy handling) should be read again
+  state.staleRaws = Object.values(raws).filter(r => r && !r.error && !r.blank && r.local && r.local.verified === undefined).length;
   const overrides = (await dbGet("kv", "overrides")) || {};
   state.bridge.set_state(JSON.stringify(state.files), JSON.stringify(raws),
                          JSON.stringify(overrides), state.roster);
@@ -424,6 +429,7 @@ function viewDashboard() {
   const ready = !!state.template;
 
   $("#view").innerHTML = `
+  ${ready && state.staleRaws && !r.running ? `<div class="banner">The page reader has been improved since ${state.staleRaws} stored page(s) were read. Press <b>Re-read all pages</b> below to read them again. For a clean re-test, use <i>Erase everything in this browser</i> in Settings and add the scans again instead, so earlier corrections can't land on the wrong survey.</div>` : ""}
   ${ready ? "" : `<div class="banner">Load the blank survey PDF in <a href="#/settings">Settings</a> before processing scans.</div>`}
   <div class="stats">
     <div class="stat"><b>${stats.files}</b><span>files</span></div>
@@ -522,7 +528,9 @@ async function retryFailed() {
   } catch (e) {
     runError(e.message);
   } finally {
+    const stopped = state.run.stop;
     Object.assign(state.run, { running: false, current: "" });
+    if (!stopped) state.staleRaws = 0;
     dirty();
     flash("Finished reading the pages again. Corrections you made are kept.");
     render();
@@ -787,9 +795,9 @@ function viewSettings() {
       Below the first number but above the second, the answer is flagged as unsure for you to check.
       After changing these, press <i>Re-read all pages</i> on the Dashboard.</p>
       <label class="blk" for="markT">Counts as marked at</label>
-      <input type="number" id="markT" step="0.01" min="0.02" max="1" value="${st.markThreshold}">
+      <input type="number" id="markT" step="0.005" min="0.01" max="1" value="${st.markThreshold}">
       <label class="blk" for="unsT">Flagged as unsure at</label>
-      <input type="number" id="unsT" step="0.01" min="0.01" max="1" value="${st.unsureThreshold}">
+      <input type="number" id="unsT" step="0.002" min="0.001" max="1" value="${st.unsureThreshold}">
       <div style="margin-top:10px" class="row"><button id="saveSettings" class="ghost">Save</button>
         <button id="resetSettings" class="ghost">Back to defaults</button></div>
     </div>
@@ -808,7 +816,7 @@ function viewSettings() {
   const saveThresholds = async (m, u) => {
     if (!(m > u && u > 0)) return flash("The 'marked' number must be larger than the 'unsure' number.", "warn");
     st.markThreshold = m; st.unsureThreshold = u;
-    await dbPut("kv", "settings", { ...st });
+    await dbPut("kv", "settings", { ...st, version: SETTINGS_VERSION });
     flash("Saved. Press Re-read all pages on the Dashboard to apply them to pages already read.");
     viewSettings();
   };

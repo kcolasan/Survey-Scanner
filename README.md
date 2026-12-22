@@ -21,9 +21,13 @@ There are two ways to run it. Both use the same engine and produce the same Exce
 Everything happens inside your browser and nothing is uploaded:
 
 - PDFs are turned into page images in the browser (pdf.js).
-- Each page is matched against the pages of the blank form to find which page it is, lined up with it, and
-  every answer box is checked for ink that isn't printed on the blank form (`web/omr.js`). A clear mark counts
-  as an answer; a faint or ambiguous mark, or ink spilling from a neighbouring box, is flagged as unsure.
+- Each page is matched against the pages of the blank form, at a range of sizes and both ways up, to find which
+  page it is (photocopies and "fit to page" printing change the size). It is lined up with that page, every
+  answer box is located on the scan, and ink that isn't printed on the blank form is counted against the scan's
+  local background (`web/omr.js`). A clear mark counts as an answer; a faint or ambiguous mark, or ink spilling
+  from a neighbouring box, is flagged as unsure. A question where nothing was found is flagged for a check, and
+  a page that can't be identified or lined up well has every question flagged. Empty backs of sheets from
+  two-sided scanning are skipped.
 - Handwriting areas (respondent ID, zip, age, counts, "Other" lines) are checked for ink. If something is
   written there, the review screen asks you to type it.
 - Readings, your corrections and the roster are stored in the browser's own storage (IndexedDB) on that
