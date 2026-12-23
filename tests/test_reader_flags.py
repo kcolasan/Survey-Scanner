@@ -43,6 +43,14 @@ class ReaderFlags(unittest.TestCase):
             _, flags, _ = resolve_item(it, {"marked": [], "uncertain": []})
             self.assertNotIn("check_blank", [f["code"] for f in flags], kind)
 
+    def test_blank_other_row_is_not_flagged(self):
+        # an "Other - please specify" row: a single-select with a write-in line
+        it = dict(self.item("single"), text_col="OtherText")
+        _, flags, _ = resolve_item(it, {"marked": [], "uncertain": [], "check_blank": True, "write_in_ink": False})
+        self.assertEqual([f["code"] for f in flags], [])
+        _, flags, _ = resolve_item(it, {"marked": [], "uncertain": [], "check_blank": True, "write_in_ink": True})
+        self.assertIn("type_in", [f["code"] for f in flags])
+
     def test_marked_answer_is_not_flagged_blank(self):
         it = self.item("single")
         opt = it["options"][0]["id"]

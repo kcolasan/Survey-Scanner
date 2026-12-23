@@ -28,6 +28,9 @@ Everything happens inside your browser and nothing is uploaded:
   from a neighbouring box, is flagged as unsure. A question where nothing was found is flagged for a check, and
   a page that can't be identified or lined up well has every question flagged. Empty backs of sheets from
   two-sided scanning are skipped.
+- Handwritten numbers (ID, zip code, age, counts) get a *suggested* reading from a small digit reader that runs in
+  the browser (`web/digits.js`, weights in `web/digits.bin`). The suggestion is filled in for the reviewer, who
+  checks it against the scan and saves; nothing is exported until then. Names and other free text are typed.
 - Handwriting areas (respondent ID, zip, age, counts, "Other" lines) are checked for ink. If something is
   written there, the review screen asks you to type it.
 - Readings, your corrections and the roster are stored in the browser's own storage (IndexedDB) on that

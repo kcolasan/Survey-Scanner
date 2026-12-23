@@ -10,6 +10,7 @@
 import { loadPyodide } from "./vendor/pyodide/pyodide.mjs";
 import * as pdfjs from "./vendor/pdfjs/pdf.min.mjs";
 import * as omr from "./omr.js";
+import * as digits from "./digits.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
 // decoders for scanner images (black-and-white CCITT/JBIG2 pages, JPEG 2000): without them
@@ -108,6 +109,9 @@ async function boot() {
   state.py = py;
   state.bridge = py.pyimport("bridge");
 
+  // the handwritten-number reader (suggestions only); the site works without it
+  try { await digits.loadModel(new URL("./digits.bin", import.meta.url).href); }
+  catch (e) { console.warn("number reader not loaded:", e); }
   const savedSettings = await dbGet("kv", "settings");
   // thresholds saved by an earlier version of the reader mean something different now
   if (savedSettings && savedSettings.version === SETTINGS_VERSION) Object.assign(state.settings, savedSettings);
@@ -712,7 +716,11 @@ function viewSurvey(key, page) {
       input = `<div class="opts">${it.options.map(o => `<label><input type="checkbox" name="sel_${var_}" value="${esc(o.id)}" ${sel.includes(o.id) ? "checked" : ""}> ${esc(o.label)}
         ${o.id === it.text_option ? `&nbsp;<input type="text" name="txt_${var_}" value="${esc(cur.selection.text || "")}" size="34" placeholder="write-in text">` : ""}</label>`).join("")}</div>`;
     } else {
-      input = `<input type="text" name="txt_${var_}" value="${esc(cur.selection.text || "")}" size="30">`;
+      // a number the reader suggests is filled in for the reviewer to check; saving the page confirms it
+      const sug = !cur.selection.text && !cur.overridden && cur.selection.suggest ? cur.selection.suggest : "";
+      const unsure = sug && (cur.selection.suggest_conf || 0) < 0.85;
+      input = `<input type="text" name="txt_${var_}" value="${esc(cur.selection.text || sug)}" size="30" class="${sug ? (unsure ? "suggested unsure" : "suggested") : ""}">
+        ${sug ? `<span class="hint">${unsure ? "Unsure suggestion" : "Suggested"} from the handwriting: check it against the scan.</span>` : ""}`;
     }
     const vals = Object.entries(cur.values).map(([c, v]) => `<code>${esc(c)}=${esc(v ?? "")}</code>`).join(" ");
     return `<fieldset class="item ${open.length ? "flagged" : ""}">

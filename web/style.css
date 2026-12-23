@@ -72,3 +72,6 @@
   .scan canvas { width:100%; height:auto; display:block; cursor:zoom-in; }
   .scan.zoom canvas { width:200%; max-width:none; cursor:zoom-out; }
   .scan.zoom { overflow:auto; max-height:92vh; }
+
+input.suggested { background: #fff8d6; border-color: #d9b600; }
+input.suggested.unsure { background: #ffe9d6; border-color: #e08a00; }

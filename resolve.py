@@ -32,6 +32,9 @@ def _cands(item, ids):
     return [{"id": i, "label": option_by_id(item, i)["label"]} for i in ids]
 
 
+# a suggested number at least this likely is shown as a normal suggestion; below it, as unsure
+SUGGEST_SURE = 0.85
+
 CHECK_BLANK = ("No mark was found for this question. Check the scan in case a light or small mark was missed "
                "(saving the page confirms it was left blank).")
 
@@ -70,7 +73,9 @@ def resolve_item(item: dict, res: dict | None) -> tuple[dict, list, dict]:
             flags.append(_flag("uncertain_mark", "warn",
                 "A mark may be present but is faint or ambiguous; left blank.",
                 _cands(item, unc)))
-        elif res.get("check_blank"):
+        elif res.get("check_blank") and not (item.get("text_col") and not res.get("write_in_ink")):
+            # an "Other - please specify" row left completely empty is normal: no flag.
+            # If something is written on its line, the type_in flag below still asks for it.
             flags.append(_flag("check_blank", "warn", CHECK_BLANK))
         if item.get("text_col"):
             values[item["text_col"]] = wi or None
@@ -119,9 +124,17 @@ def resolve_item(item: dict, res: dict | None) -> tuple[dict, list, dict]:
     raw = clean(res.get("text"))
     var = item["var"]
     if not raw:
+        sug = clean(res.get("suggest"))
         if res.get("handwriting"):
-            flags.append(_flag("type_in", "warn", "Handwriting found here. Type what is written."))
-        return values, flags, {"selected": [], "text": None}
+            if sug:
+                sure = (res.get("suggest_conf") or 0) >= SUGGEST_SURE
+                flags.append(_flag("type_in", "warn",
+                    f"Handwriting found here. The reader suggests \"{sug}\""
+                    + ("" if sure else " but is not sure") + ": check it against the scan, correct it if needed, and save."))
+            else:
+                flags.append(_flag("type_in", "warn", "Handwriting found here. Type what is written."))
+        return values, flags, {"selected": [], "text": None,
+                               "suggest": sug or None, "suggest_conf": res.get("suggest_conf")}
     if res.get("legible") is False:
         flags.append(_flag("illegible", "warn", f"Handwriting hard to read (read as \"{raw}\")."))
     val = raw

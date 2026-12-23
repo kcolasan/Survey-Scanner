@@ -18,6 +18,8 @@
 // Coordinates: template pixels at 150 dpi from the top-left corner; the layout (layout.py)
 // is in PDF points and is converted here.
 
+import * as digits from "./digits.js";
+
 export const DPI = 150;
 const PT = DPI / 72;
 
@@ -183,7 +185,7 @@ export function buildTemplate(layout, pages) {
     const img = pages[i];
     const lp = layout.pages[String(i + 1)] || { boxes: [], zones: [] };
     const ink = inkMapGlobal(img);
-    const t = { pno: i + 1, w: img.w, h: img.h, img, ink, inkDil: dilate(ink, img.w, img.h, 3),
+    const t = { pno: i + 1, w: img.w, h: img.h, img, ink, inkDil: dilate(ink, img.w, img.h, 3), inkDil2: dilate(ink, img.w, img.h, 2),
                 s32: flatten(shrink(img, 32)), s16: flatten(shrink(img, 16)), half: shrink(img, 2),
                 boxes: [], zones: [] };
     let inkCount = 0; for (const v of ink) inkCount += v;
@@ -456,6 +458,49 @@ function extraInk(scanInk, sw, sh, t, A, ox, oy, x0, y0, x1, y1) {
   return { extra, n };
 }
 
+function zoneMask(scanInk, sw, sh, t, A, x0, y0, x1, y1) {
+  // extra ink over a template rectangle, on the template's pixel grid, with the printed
+  // lines and text removed. The area is first nudged (up to 5 px) so its printed line sits
+  // exactly on the scan's line.
+  const X0 = Math.max(0, Math.floor(x0)), X1 = Math.min(t.w - 1, Math.ceil(x1));
+  const Y0 = Math.max(0, Math.floor(y0)), Y1 = Math.min(t.h - 1, Math.ceil(y1));
+  const w = X1 - X0 + 1, h = Y1 - Y0 + 1, m = new Uint8Array(w * h);
+  const at = (u, v, ox, oy) => {
+    const x = Math.round(A[0] * u + A[1] * v + A[2] + ox), y = Math.round(A[3] * u + A[4] * v + A[5] + oy);
+    return x >= 0 && y >= 0 && x < sw && y < sh && scanInk[y * sw + x];
+  };
+  const printed = [];
+  for (let v = Y0; v <= Y1; v++) for (let u = X0; u <= X1; u++) if (t.ink[v * t.w + u]) printed.push(u, v);
+  let bo = [0, 0], best = -1;
+  if (printed.length >= 20) for (let oy = -5; oy <= 5; oy++) for (let ox = -5; ox <= 5; ox++) {
+    let hit = 0;
+    for (let i = 0; i < printed.length; i += 2) if (at(printed[i], printed[i + 1], ox, oy)) hit++;
+    const sc = hit - 0.5 * (ox * ox + oy * oy);
+    if (sc > best) { best = sc; bo = [ox, oy]; }
+  }
+  const under = [];
+  for (let v = Y0; v <= Y1; v++) for (let u = X0; u <= X1; u++) {
+    if (!at(u, v, bo[0], bo[1])) continue;
+    if (t.inkDil2[v * t.w + u]) under.push(u - X0, v - Y0);
+    else m[(v - Y0) * w + u - X0] = 1;
+  }
+  // a digit written across the printed line: put back the ink under the line where the
+  // writing continues just above and below it
+  const back = [];
+  for (let i = 0; i < under.length; i += 2) {
+    const x = under[i], y = under[i + 1];
+    let up = false, dn = false;
+    for (let d = 1; d <= 6; d++) for (let dx = -1; dx <= 1; dx++) {
+      const xx = x + dx; if (xx < 0 || xx >= w) continue;
+      if (y - d >= 0 && m[(y - d) * w + xx]) up = true;
+      if (y + d < h && m[(y + d) * w + xx]) dn = true;
+    }
+    if (up && dn) back.push((y * w) + x);
+  }
+  for (const k of back) m[k] = 1;
+  return { m, w, h };
+}
+
 function findBox(inkD, sw, sh, A, b, R = 5) {
   // where is this box's printed outline on the scan, near where the page fit puts it?
   const O = b.outline, n = O.length / 2;
@@ -642,6 +687,16 @@ export function readPage(scan, tpl, form, expectedPage, opts = {}) {
       it.write_in_ink = written;
     } else {
       raw.items[z.var] = { text: "", handwriting: written || poor };
+      const kind = form.items?.[z.var]?.kind;
+      if (written && digits.ready() && (kind === "id" || kind === "number" || kind === "zip")) {
+        const zm = zoneMask(ink, scan.w, scan.h, t, A, z.px0 - 10, z.py0 - 14, z.px1 + 40, z.py1 + 8);
+        const rd = digits.readNumber(zm.m, zm.w, zm.h);
+        if (rd) {
+          raw.items[z.var].suggest = rd.text;
+          raw.items[z.var].suggest_conf = +rd.conf.toFixed(3);
+          raw.items[z.var].suggest_digits = rd.digits.map(d => [d.d, +d.p.toFixed(2), d.alt, +d.palt.toFixed(2)]);
+        }
+      }
     }
     (raw.local.zones ||= {})[z.var] = r.extra;
   }
