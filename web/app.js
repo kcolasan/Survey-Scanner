@@ -116,6 +116,7 @@ async function boot() {
   // thresholds saved by an earlier version of the reader mean something different now
   if (savedSettings && savedSettings.version === SETTINGS_VERSION) Object.assign(state.settings, savedSettings);
   state.roster = (await dbGet("kv", "roster")) || "";
+  state.lastBackup = (await dbGet("kv", "last_backup")) || null;
   state.files = await dbAll("files");
   const spec = await dbGet("kv", "spec");
   if (spec) {
@@ -171,6 +172,77 @@ function download(bytes, name, type) {
   const a = Object.assign(document.createElement("a"), { href: url, download: name });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+// ------------------------------------------------------------------ backup ----
+// One file holding everything this site keeps in the browser. Layout:
+//   "SURVEYSCANNER-BACKUP 1\n" + 12-digit header length + "\n" + header JSON + each record's bytes in order.
+// The header lists every record (store, key, kind, size). Scan images are written as they are
+// stored (JPEG), so a backup of 300 surveys is several hundred MB; nothing is held in memory at once.
+const BACKUP_MAGIC = "SURVEYSCANNER-BACKUP 1\n";
+const BACKUP_STORES = ["kv", "files", "raws", "images"];
+
+async function makeBackup(withImages) {
+  const enc = new TextEncoder(), entries = [], parts = [];
+  for (const store of BACKUP_STORES) {
+    if (store === "images" && !withImages) continue;
+    const all = await dbAll(store);
+    for (const [key, val] of Object.entries(all)) {
+      let kind, part, type = "";
+      if (val instanceof Blob) { kind = "blob"; part = val; type = val.type; }
+      else if (val instanceof ArrayBuffer) { kind = "ab"; part = val; }
+      else if (ArrayBuffer.isView(val)) { kind = "u8"; part = new Uint8Array(val.buffer, val.byteOffset, val.byteLength); }
+      else { kind = "json"; part = enc.encode(JSON.stringify(val)); }
+      entries.push({ store, key, kind, type, size: part.size ?? part.byteLength });
+      parts.push(part);
+    }
+  }
+  const head = enc.encode(JSON.stringify({ app: "survey-scanner", version: 1, made: new Date().toISOString(),
+                                           form: state.form?.name || "", withImages, entries }));
+  const magic = enc.encode(BACKUP_MAGIC + String(head.length).padStart(12, "0") + "\n");
+  return { blob: new Blob([magic, head, ...parts], { type: "application/octet-stream" }), count: entries.length };
+}
+
+async function readBackupHeader(file) {
+  const first = await file.slice(0, BACKUP_MAGIC.length + 13).text();
+  if (!first.startsWith(BACKUP_MAGIC)) throw new Error("this is not a Survey Scanner backup file");
+  const len = parseInt(first.slice(BACKUP_MAGIC.length, BACKUP_MAGIC.length + 12), 10);
+  const start = BACKUP_MAGIC.length + 13;
+  const head = JSON.parse(await file.slice(start, start + len).text());
+  let pos = start + len;
+  for (const e of head.entries) { e.pos = pos; pos += e.size; }
+  if (pos !== file.size) throw new Error("the backup file is incomplete or damaged");
+  return head;
+}
+
+async function restoreBackup(file, onProgress) {
+  const head = await readBackupHeader(file);
+  for (const store of BACKUP_STORES) await tx(store, "readwrite", s => s.clear());
+  const BATCH = 40;
+  for (let i = 0; i < head.entries.length; i += BATCH) {
+    const batch = head.entries.slice(i, i + BATCH);
+    const vals = await Promise.all(batch.map(async e => {
+      const part = file.slice(e.pos, e.pos + e.size, e.type || "");
+      if (e.kind === "blob") return new Blob([await part.arrayBuffer()], { type: e.type });
+      if (e.kind === "ab") return await part.arrayBuffer();
+      if (e.kind === "u8") return new Uint8Array(await part.arrayBuffer());
+      return JSON.parse(await part.text());
+    }));
+    // one transaction per store in this batch
+    const byStore = {};
+    batch.forEach((e, k) => (byStore[e.store] ||= []).push([e.key, vals[k]]));
+    for (const [store, list] of Object.entries(byStore))
+      await tx(store, "readwrite", s => { for (const [k, v] of list) s.put(v, k); });
+    onProgress?.(Math.min(i + BATCH, head.entries.length), head.entries.length);
+  }
+  return head;
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement("a"), { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 120000);
 }
 
 async function sha12(buf) {
@@ -460,6 +532,8 @@ function viewDashboard() {
     <div class="stat ${stats.needs ? "alert" : ""}"><b>${stats.needs}</b><span>need review</span></div>
     <div class="stat ${stats.open ? "alert" : ""}"><b>${stats.open}</b><span>open flags</span></div>
   </div>
+  ${Object.keys(state.files).length ? `<p class="hint" style="margin:4px 0 10px">${state.lastBackup ? `Last backup: ${esc(new Date(state.lastBackup).toLocaleString())}.` : "No backup made yet."}
+    <a href="#/settings">Back up in Settings</a> at the end of each session.</p>` : ""}
   <div class="grid2">
     <div class="card">
       <h2>Add scans</h2>
@@ -831,6 +905,18 @@ function viewSettings() {
       <p class="hint" id="usage">Checking storage…</p>
       <p class="hint">Nothing is sent anywhere: scans, readings and corrections stay in this browser profile on this computer.
       Download the Excel file to keep results elsewhere.</p>
+      <h3 style="margin:14px 0 6px">Backup</h3>
+      <p class="hint">Saves everything this site holds (scans, readings, your corrections, the roster and the form files)
+      to one file on this computer, so work can be restored if the browser data is lost or on another computer.
+      ${state.lastBackup ? `Last backup: ${esc(new Date(state.lastBackup).toLocaleString())}.` : "No backup made yet in this browser."}</p>
+      <div class="msg warn" style="margin:6px 0">The backup file contains participants' answers, IDs and scanned surveys.
+      Keep it where only the study team can open it; don't email it or put it on a shared drive others can see.</div>
+      <div class="row"><button id="backupBtn">Back up everything</button>
+        <button id="backupSmallBtn" class="ghost" title="Readings, corrections, roster and form, without the scan images. Scans can be added again from the PDFs.">Back up without scan images</button></div>
+      <label class="blk" style="margin-top:12px">Restore from a backup file (replaces everything in this browser)</label>
+      <div class="row"><input type="file" id="restoreFile" accept=".surveybackup,application/octet-stream">
+        <button id="restoreBtn" class="ghost">Restore</button></div>
+      <h3 style="margin:14px 0 6px">Start over</h3>
       <button id="eraseBtn" class="ghost">Erase everything in this browser</button>
     </div>
   </div>`;
@@ -881,6 +967,40 @@ function viewSettings() {
     }
   };
   if ($("#dlSpec")) $("#dlSpec").onclick = async () => download(await dbGet("kv", "spec"), "spec.json", "application/json");
+  const doBackup = async withImages => {
+    if (state.run.running) return flash("Wait for processing to finish (or stop it) before making a backup.", "warn");
+    flash("Preparing the backup…", "warn");
+    try {
+      const { blob, count } = await makeBackup(withImages);
+      const stamp = new Date().toISOString().slice(0, 16).replace("T", "_").replace(":", "");
+      saveBlob(blob, `survey-scanner-backup_${stamp}${withImages ? "" : "_no-scans"}.surveybackup`);
+      state.lastBackup = Date.now();
+      await dbPut("kv", "last_backup", state.lastBackup);
+      flash(`Backup saved to your Downloads folder (${(blob.size / 1e6).toFixed(0)} MB, ${count} records).`);
+      viewSettings();
+    } catch (e) { flash("The backup could not be made: " + e.message, "err"); }
+  };
+  $("#backupBtn").onclick = () => doBackup(true);
+  $("#backupSmallBtn").onclick = () => doBackup(false);
+  $("#restoreBtn").onclick = async () => {
+    const f = $("#restoreFile").files[0];
+    if (!f) return flash("Choose a backup file first.", "warn");
+    if (state.run.running) return flash("Stop processing before restoring a backup.", "warn");
+    let head;
+    try { head = await readBackupHeader(f); } catch (e) { return flash("Can't restore: " + e.message + ".", "err"); }
+    if (confirmRemove.pending !== "restore") {
+      confirmRemove.pending = "restore";
+      return flash(`This backup is from ${new Date(head.made).toLocaleString()}${head.form ? ` (${head.form})` : ""}.
+        Press Restore again to replace everything in this browser with it.`, "warn");
+    }
+    confirmRemove.pending = null;
+    try {
+      await restoreBackup(f, (n, tot) => flash(`Restoring… ${n} of ${tot}`, "warn"));
+      flash("Restored. Reloading…");
+      location.hash = "#/";
+      location.reload();
+    } catch (e) { flash("The restore failed part-way: " + e.message + ". Try again with the same file.", "err"); }
+  };
   $("#eraseBtn").onclick = async () => {
     if (confirmRemove.pending !== "erase") {
       confirmRemove.pending = "erase";
